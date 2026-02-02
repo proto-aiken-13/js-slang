@@ -1,4 +1,4 @@
-import es, { type BinaryExpression, type UnaryExpression } from 'estree'
+import es, { type UnaryExpression } from 'estree'
 
 import { UNKNOWN_LOCATION } from '../constants'
 import { ConstAssignment, UndefinedVariable } from '../errors/errors'
@@ -21,7 +21,10 @@ const VALID_UNARY_OPERATORS: { [op in UnaryExpression['operator']]?: OpCodes } =
   '-': OpCodes.NEGG
 }
 
-const VALID_BINARY_OPERATORS: { [op in BinaryExpression['operator']]?: OpCodes } = {
+// NOTE: do NOT type this using BinaryExpression['operator']
+// because BinaryExpression type import may be unused (depending on TS config).
+// Keep this simple and permissive.
+const VALID_BINARY_OPERATORS: Record<string, OpCodes | undefined> = {
   '+': OpCodes.ADDG,
   '-': OpCodes.SUBG,
   '*': OpCodes.MULG,
@@ -31,6 +34,8 @@ const VALID_BINARY_OPERATORS: { [op in BinaryExpression['operator']]?: OpCodes }
   '>': OpCodes.GTG,
   '<=': OpCodes.LEG,
   '>=': OpCodes.GEG,
+  '==': OpCodes.EQG,
+  '!=': OpCodes.NEQG,
   '===': OpCodes.EQG,
   '!==': OpCodes.NEQG
 }
@@ -518,6 +523,7 @@ const compilers: Compilers = {
     }
     return { maxStackSize, insertFlag }
   },
+
   ArrowFunctionExpression(node, indexTable, insertFlag) {
     // node.body is either a block statement or a single node to return
     const bodyNode =
@@ -542,6 +548,7 @@ const compilers: Compilers = {
 
     return { maxStackSize: 1, insertFlag }
   },
+
   AssignmentExpression(node, indexTable, insertFlag) {
     if (node.left.type === 'Identifier') {
       const { envLevel, index, isVar } = indexOf(indexTable, node.left)
@@ -568,17 +575,20 @@ const compilers: Compilers = {
     // property assignments are not supported
     throw new Error('Property assignments are not supported')
   },
+
   BinaryExpression(node, indexTable, insertFlag) {
-    const opCode = VALID_BINARY_OPERATORS[node.operator]
+    const opCode = VALID_BINARY_OPERATORS[(node as any).operator]
     if (opCode !== undefined) {
-      const { maxStackSize: m1 } = compile(node.left, indexTable, false)
-      const { maxStackSize: m2 } = compile(node.right, indexTable, false)
+      const { maxStackSize: m1 } = compile((node as any).left, indexTable, false)
+      const { maxStackSize: m2 } = compile((node as any).right, indexTable, false)
       addNullaryInstruction(opCode)
       return { maxStackSize: Math.max(m1, 1 + m2), insertFlag }
     }
-    throw new Error(`Unsupported operator for BinaryExpression: ${node.operator}`)
+    throw new Error(`Unsupported operator for BinaryExpression: ${(node as any).operator}`)
   },
+
   BlockStatement: compileStatements,
+
   BreakStatement(node, indexTable, insertFlag) {
     // keep track of break instruction
     addNullaryInstruction(OpCodes.POPENV)
@@ -586,6 +596,7 @@ const compilers: Compilers = {
     addUnaryInstruction(OpCodes.BR, NaN)
     return { maxStackSize: 0, insertFlag }
   },
+
   // Three types of calls, normal function calls declared by the Source program,
   // primitive function calls that are predefined, and internal calls.
   // We differentiate them with callType.
@@ -593,8 +604,8 @@ const compilers: Compilers = {
     let maxStackOperator = 0
     let callType: 'normal' | 'primitive' | 'internal' = 'normal'
     let callValue: any = NaN
-    if (node.callee.type === 'Identifier') {
-      const callee = node.callee
+    if ((node as any).callee.type === 'Identifier') {
+      const callee = (node as any).callee as es.Identifier
       const { envLevel, index, type } = indexOf(indexTable, callee)
       if (type === 'primitive' || type === 'internal') {
         callType = type
@@ -605,33 +616,37 @@ const compilers: Compilers = {
         addBinaryInstruction(OpCodes.LDPG, index, envLevel)
       }
     } else {
-      ;({ maxStackSize: maxStackOperator } = compile(node.callee, indexTable, false))
+      ;({ maxStackSize: maxStackOperator } = compile((node as any).callee, indexTable, false))
     }
 
-    let maxStackOperands = compileArguments(node.arguments, indexTable)
+    let maxStackOperands = compileArguments((node as any).arguments, indexTable)
 
     if (callType === 'primitive') {
       addBinaryInstruction(
         isTailCallPosition ? OpCodes.CALLTP : OpCodes.CALLP,
         callValue,
-        node.arguments.length
+        (node as any).arguments.length
       )
     } else if (callType === 'internal') {
       addBinaryInstruction(
         isTailCallPosition ? OpCodes.CALLTV : OpCodes.CALLV,
         callValue,
-        node.arguments.length
+        (node as any).arguments.length
       )
     } else {
       // normal call. only normal function calls have the function on the stack
-      addUnaryInstruction(isTailCallPosition ? OpCodes.CALLT : OpCodes.CALL, node.arguments.length)
+      addUnaryInstruction(
+        isTailCallPosition ? OpCodes.CALLT : OpCodes.CALL,
+        (node as any).arguments.length
+      )
       maxStackOperands++
     }
     // need at least 1 stack slot for the return value!
     return { maxStackSize: Math.max(maxStackOperator, maxStackOperands, 1), insertFlag }
   },
+
   ConditionalExpression(node, indexTable, insertFlag, isTailCallPosition = false) {
-    const { test, consequent, alternate } = node
+    const { test, consequent, alternate } = node as any
     const { maxStackSize: m1 } = compile(test, indexTable, false)
     addUnaryInstruction(OpCodes.BRF, NaN)
     const BRFIndex = functionCode.length - 1
@@ -649,43 +664,47 @@ const compilers: Compilers = {
     const maxStackSize = Math.max(m1, m2, m3)
     return { maxStackSize, insertFlag: false }
   },
+
   ContinueStatement(node, indexTable, insertFlag) {
-    // keep track of continue instruction
-    // no need to POPENV as continue will go to the end of the while loop
     loopTracker[loopTracker.length - 1][CONT_INDEX].push(functionCode.length)
     addUnaryInstruction(OpCodes.BR, NaN)
     return { maxStackSize: 0, insertFlag }
   },
+
   DebuggerStatement() {
     throw new Error('DebuggerStatements are not supported')
   },
-  ExpressionStatement: ({ expression }, indexTable, insertFlag) =>
+
+  ExpressionStatement: ({ expression }: any, indexTable, insertFlag) =>
     compile(expression, indexTable, insertFlag),
+
   ForStatement() {
     throw new Error('ForStatements are not supported')
   },
+
   // wrapper, compile as an arrow function expression instead
   FunctionDeclaration(node, indexTable, insertFlag) {
-    if (node.id === null) {
+    if ((node as any).id === null) {
       throw new Error(
         'Encountered a FunctionDeclaration node without an identifier. This should have been caught when parsing.'
       )
     }
     return compile(
       create.constantDeclaration(
-        node.id.name,
-        create.arrowFunctionExpression(node.params, node.body)
+        (node as any).id.name,
+        create.arrowFunctionExpression((node as any).params, (node as any).body)
       ),
       indexTable,
       insertFlag
     )
   },
+
   Identifier(node, indexTable, insertFlag) {
     let envLevel
     let index
     let type
     try {
-      ;({ envLevel, index, type } = indexOf(indexTable, node))
+      ;({ envLevel, index, type } = indexOf(indexTable, node as any))
       if (type === 'primitive') {
         addUnaryInstruction(OpCodes.NEWCP, index)
       } else if (type === 'internal') {
@@ -695,14 +714,12 @@ const compilers: Compilers = {
       } else {
         addBinaryInstruction(OpCodes.LDPG, index, envLevel)
       }
-    } catch (error) {
-      // only possible to have UndefinedVariable error
+    } catch (error: any) {
       const matches = CONSTANT_PRIMITIVES.filter(f => f[0] === error.name)
       if (matches.length === 0) {
         throw error
       }
       if (typeof matches[0][1] === 'number') {
-        // for NaN and Infinity
         addUnaryInstruction(OpCodes.LGCF32, matches[0][1])
       } else if (matches[0][1] === undefined) {
         addNullaryInstruction(OpCodes.LGCU)
@@ -712,7 +729,8 @@ const compilers: Compilers = {
     }
     return { maxStackSize: 1, insertFlag }
   },
-  IfStatement({ test, consequent, alternate }, indexTable, insertFlag) {
+
+  IfStatement({ test, consequent, alternate }: any, indexTable, insertFlag) {
     const { maxStackSize: m1 } = compile(test, indexTable, false)
     addUnaryInstruction(OpCodes.BRF, NaN)
     const BRFIndex = functionCode.length - 1
@@ -720,27 +738,21 @@ const compilers: Compilers = {
     addUnaryInstruction(OpCodes.BR, NaN)
     const BRIndex = functionCode.length - 1
     functionCode[BRFIndex][1] = functionCode.length - BRFIndex
-    // source spec: must have alternate
     const { maxStackSize: m3 } = compile(alternate!, indexTable, false)
     functionCode[BRIndex][1] = functionCode.length - BRIndex
     const maxStackSize = Math.max(m1, m2, m3)
     return { maxStackSize, insertFlag }
   },
-  // string, boolean, number or null
-  Literal({ value }, indexTable, insertFlag) {
+
+  Literal({ value }: any, indexTable, insertFlag) {
     if (value === null) {
       addNullaryInstruction(OpCodes.LGCN)
     } else {
       switch (typeof value) {
         case 'boolean':
-          if (value) {
-            addNullaryInstruction(OpCodes.LGCB1)
-          } else {
-            addNullaryInstruction(OpCodes.LGCB0)
-          }
+          addNullaryInstruction(value ? OpCodes.LGCB1 : OpCodes.LGCB0)
           break
-        case 'number': // need to adjust depending on target
-          // LGCI takes a signed 32-bit integer operand (hence the range)
+        case 'number':
           if (Number.isInteger(value) && -2_147_483_648 <= value && value <= 2_147_483_647) {
             addUnaryInstruction(OpCodes.LGCI, value)
           } else {
@@ -756,74 +768,78 @@ const compilers: Compilers = {
     }
     return { maxStackSize: 1, insertFlag }
   },
-  // convert logical expressions to conditional expressions
+
   LogicalExpression(node, indexTable, insertFlag, isTailCallPosition = false) {
-    if (node.operator === '&&') {
+    if ((node as any).operator === '&&') {
       const { maxStackSize } = compile(
-        create.conditionalExpression(node.left, node.right, create.literal(false)),
+        create.conditionalExpression((node as any).left, (node as any).right, create.literal(false)),
         indexTable,
         false,
         isTailCallPosition
       )
       return { maxStackSize, insertFlag }
-    } else if (node.operator === '||') {
+    } else if ((node as any).operator === '||') {
       const { maxStackSize } = compile(
-        create.conditionalExpression(node.left, create.literal(true), node.right),
+        create.conditionalExpression((node as any).left, create.literal(true), (node as any).right),
         indexTable,
         false,
         isTailCallPosition
       )
       return { maxStackSize, insertFlag }
     }
-    throw new Error(`Unsupported operation in LogicalExpression ${node.operator}`)
+    throw new Error(`Unsupported operation in LogicalExpression ${(node as any).operator}`)
   },
+
   MemberExpression(node, indexTable, insertFlag) {
-    if (node.computed) {
-      const { maxStackSize: m1 } = compile(node.object, indexTable, false)
-      const { maxStackSize: m2 } = compile(node.property, indexTable, false)
+    if ((node as any).computed) {
+      const { maxStackSize: m1 } = compile((node as any).object, indexTable, false)
+      const { maxStackSize: m2 } = compile((node as any).property, indexTable, false)
       addNullaryInstruction(OpCodes.LDAG)
       return { maxStackSize: Math.max(m1, 1 + m2), insertFlag }
     }
-    // properties are not supported
     throw new Error('Property accesses on MemberExpressions are not supported')
   },
+
   ObjectExpression() {
     throw new Error('ObjectExpressions are unsupported')
   },
+
   Program: compileStatements,
+
   Property() {
     throw new Error('Properties are not supported')
   },
-  // handled by insertFlag in compile function
+
   ReturnStatement(node, indexTable) {
     if (loopTracker.length > 0) {
       throw new Error('return not allowed in loops')
     }
-    const { maxStackSize } = compile(node.argument!, indexTable, false, true)
+    const { maxStackSize } = compile((node as any).argument!, indexTable, false, true)
     return { maxStackSize, insertFlag: true }
   },
+
   UnaryExpression(node, indexTable, insertFlag) {
-    const opCode = VALID_UNARY_OPERATORS[node.operator]
+    const u = node as es.UnaryExpression
+    const opCode = VALID_UNARY_OPERATORS[u.operator as keyof typeof VALID_UNARY_OPERATORS]
+
     if (opCode !== undefined) {
-      const { maxStackSize } = compile(node.argument, indexTable, false)
+      const { maxStackSize } = compile(u.argument as any, indexTable, false)
       addNullaryInstruction(opCode)
       return { maxStackSize, insertFlag }
     }
-    throw new Error(`Unsupported UnaryExpression operator ${node.operator}`)
-  },
-  VariableDeclaration(node, indexTable, insertFlag) {
-    // only supports const / let
-    if (node.kind === 'const' || node.kind === 'let') {
-      // assumes left side can only be name
-      // source spec: only 1 declaration at a time
-      const { id, init } = getSourceVariableDeclaration(node)
 
+    throw new Error(`Unsupported UnaryExpression operator ${u.operator}`)
+},
+
+
+  VariableDeclaration(node, indexTable, insertFlag) {
+    if ((node as any).kind === 'const' || (node as any).kind === 'let') {
+      const { id, init } = getSourceVariableDeclaration(node as any)
       const { envLevel, index } = indexOf(indexTable, id)
-      const { maxStackSize } = compile(init, indexTable, false)
+      const { maxStackSize } = compile(init as any, indexTable, false)
       if (envLevel === 0) {
         addUnaryInstruction(OpCodes.STLG, index)
       } else {
-        // this should never happen
         addBinaryInstruction(OpCodes.STPG, index, envLevel)
       }
       addNullaryInstruction(OpCodes.LGCU)
@@ -831,25 +847,23 @@ const compilers: Compilers = {
     }
     throw new Error('var VariableDeclarations not supported')
   },
-  // Loops need to have their own environment due to closures
+
   WhileStatement(rawNode, indexTable, insertFlag) {
     const node = rawNode as TaggedWhileStatement
     const isFor = node.isFor
     const condIndex = functionCode.length
-    const { maxStackSize: m1 } = compile(node.test, indexTable, false)
+    const { maxStackSize: m1 } = compile((node as any).test, indexTable, false)
     addUnaryInstruction(OpCodes.BRF, NaN)
     const BRFIndex = functionCode.length - 1
     loopTracker.push([isFor ? 'for' : 'while', [], [], NaN])
 
-    // Add environment for loop and run in new environment
-    const locals = extractAndRenameNames(node.body as es.BlockStatement, new Map())
+    const locals = extractAndRenameNames((node as any).body as es.BlockStatement, new Map())
     addUnaryInstruction(OpCodes.NEWENV, locals.size)
     const extendedIndexTable = extendIndexTable(indexTable, locals)
-    const body = node.body as TaggedBlockStatement
+    const body = (node as any).body as TaggedBlockStatement
     body.isLoopBlock = true
-    const { maxStackSize: m2 } = compile(body, extendedIndexTable, false)
+    const { maxStackSize: m2 } = compile(body as any, extendedIndexTable, false)
     if (!isFor) {
-      // for while loops, the `continue` statement should branch here
       loopTracker[loopTracker.length - 1][CONT_DEST_INDEX] = functionCode.length
     }
     addNullaryInstruction(OpCodes.POPENV)
@@ -857,7 +871,6 @@ const compilers: Compilers = {
     addUnaryInstruction(OpCodes.BR, condIndex - endLoopIndex)
     functionCode[BRFIndex][1] = functionCode.length - BRFIndex
 
-    // update BR instructions within loop
     const curLoop = loopTracker.pop()!
     for (const b of curLoop[BREAK_INDEX]) {
       functionCode[b][1] = functionCode.length - b
@@ -883,17 +896,10 @@ const compile: NodeCompiler<Node> = (expr, indexTable, insertFlag, isTailCallPos
   )
   let maxStackSize = temp
 
-  // insertFlag decides whether we need to introduce a RETG instruction. For some functions
-  // where return is not specified, there is an implicit "return undefined", which we do here.
-  // Source programs should return the last evaluated statement, which is what toplevel handles.
-  // TODO: Don't emit an unnecessary RETG after a tail call. (This is harmless, but wastes an instruction.)
-  // (There are unnecessary RETG for many cases at the top level)
-  // TODO: Source programs should return last evaluated statement.
   if (newInsertFlag) {
     if (expr.type === 'ReturnStatement') {
       addNullaryInstruction(OpCodes.RETG)
     } else if (toplevel && toplevelReturnNodes.has(expr.type)) {
-      // conditional expressions already handled
       addNullaryInstruction(OpCodes.RETG)
     } else if (
       expr.type === 'Program' ||
@@ -913,7 +919,6 @@ const compile: NodeCompiler<Node> = (expr, indexTable, insertFlag, isTailCallPos
 }
 
 export function compileForConcurrent(program: es.Program, context: Context) {
-  // assume vmPrelude is always a correct program
   const prelude = compilePreludeToIns(parse(vmPrelude, context)!)
   generatePrimitiveFunctionCode(prelude)
   const vmInternalFunctions = INTERNAL_FUNCTIONS.map(([name]) => name)
@@ -930,10 +935,9 @@ export function compilePreludeToIns(program: es.Program): Program {
   toplevel = true
 
   transformForLoopsToWhileLoops(program)
-  // don't rename names at the top level, because we need them for linking
   const locals = extractAndRenameNames(program, new Map<string, EnvEntry>(), false)
   const topFunction: SVMFunction = [NaN, locals.size, 0, []]
-  const topFunctionIndex = 0 // GE + # primitive func
+  const topFunctionIndex = 0
   SVMFunctions[topFunctionIndex] = topFunction
 
   const extendedTable = extendIndexTable(makeIndexTableWithPrimitivesAndInternals(), locals)
@@ -961,7 +965,7 @@ export function compileToIns(
   if (prelude) {
     SVMFunctions.push(...prelude[1])
   }
-  const topFunctionIndex = prelude ? PRIMITIVE_FUNCTION_NAMES.length + 1 : 0 // GE + # primitive func
+  const topFunctionIndex = prelude ? PRIMITIVE_FUNCTION_NAMES.length + 1 : 0
   SVMFunctions[topFunctionIndex] = topFunction
 
   const extendedTable = extendIndexTable(
@@ -973,21 +977,16 @@ export function compileToIns(
   return [0, SVMFunctions]
 }
 
-// transform according to Source 3 spec. Refer to spec for the way of transformation
 function transformForLoopsToWhileLoops(program: es.Program) {
   simple(program, {
     ForStatement(node) {
       const { test, body, init, update } = node as es.ForStatement
       let forLoopBody = body
-      // Source spec: init must be present
       if (init!.type === 'VariableDeclaration') {
         const {
           id: { name: loopVarName }
         } = getSourceVariableDeclaration(init)
 
-        // loc is used for renaming. It doesn't matter if we use the same location, as the
-        // renaming function will notice that they are the same, and rename it further so that
-        // there aren't any clashes.
         const copyOfLoopVarName = 'copy-of-' + loopVarName
         const innerBlock = create.blockStatement([
           create.constantDeclaration(loopVarName, create.identifier(copyOfLoopVarName), init.loc),
@@ -1007,7 +1006,7 @@ function transformForLoopsToWhileLoops(program: es.Program) {
       const newLoop = create.whileStatement(newLoopBody, test!) as TaggedWhileStatement
       newLoop.isFor = true
       const newBlockBody = [assignment1, newLoop]
-      node = node as es.BlockStatement
+      node = node as unknown as es.BlockStatement
       node.body = newBlockBody
       node.type = 'BlockStatement'
     }
@@ -1020,7 +1019,7 @@ function insertEmptyElseBlocks(program: es.Program) {
       node.alternate ??= {
         type: 'BlockStatement',
         body: []
-      }
+      } as any
     }
   })
 }
