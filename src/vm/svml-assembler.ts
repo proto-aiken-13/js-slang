@@ -2,6 +2,13 @@ import Buffer from '../utils/buffer'
 import OpCodes, { getInstructionSize, OPCODE_MAX } from './opcodes'
 import type { Instruction, Program, SVMFunction } from './svml-compiler'
 
+// Pyson ESTree import
+import type { Context } from '../types'
+import { parsePythonToEstreeAst } from '../py-slang/src'
+
+// Py-slang ESTRee
+import { compileToIns } from './svml-compiler'
+
 const SVM_MAGIC = 0x5005acad
 const MAJOR_VER = 0
 const MINOR_VER = 0
@@ -125,10 +132,11 @@ function serialiseFunction(f: SVMFunction): ImFunction {
         break
       case OpCodes.BRF:
       case OpCodes.BRT:
-      case OpCodes.BR:
+      case OpCodes.BR: {
         const offset = instrOffsets[index + (instr[1] as number)] - instrOffsets[index + 1]
         b.putI(32, offset)
         break
+      }
       case OpCodes.JMP:
         throw new Error('JMP assembling not implemented')
     }
@@ -150,6 +158,9 @@ function serialiseFunction(f: SVMFunction): ImFunction {
   }
 }
 
+/**
+ * Existing assembler: Program -> binary
+ */
 export function assemble(p: Program): Uint8Array {
   const [entrypointIndex, jsonFns] = p
 
@@ -220,4 +231,17 @@ export function assemble(p: Program): Uint8Array {
   writeHeader(bin, imFns[entrypointIndex].finalOffset!, uniqueStrings.length)
 
   return bin.asArray()
+}
+
+export function assemblePython(
+  pythonCode: string,
+  context: Context,
+  variant: number = 1,
+  doValidate: boolean = false
+): Uint8Array {
+  const estreeProgram = parsePythonToEstreeAst(pythonCode, variant, doValidate)
+
+  const program: Program = compileToIns(estreeProgram, undefined, undefined)
+
+  return assemble(program)
 }

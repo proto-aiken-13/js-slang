@@ -580,8 +580,6 @@ const compilers: Compilers = {
   },
   BlockStatement: compileStatements,
   BreakStatement(node, indexTable, insertFlag) {
-    // keep track of break instruction
-    addNullaryInstruction(OpCodes.POPENV)
     loopTracker[loopTracker.length - 1][BREAK_INDEX].push(functionCode.length)
     addUnaryInstruction(OpCodes.BR, NaN)
     return { maxStackSize: 0, insertFlag }
@@ -590,6 +588,48 @@ const compilers: Compilers = {
   // primitive function calls that are predefined, and internal calls.
   // We differentiate them with callType.
   CallExpression(node, indexTable, insertFlag, isTailCallPosition = false) {
+    // --- Python lowering helpers: compile them as direct ops (no runtime prelude needed) ---
+    if (node.callee.type === 'Identifier') {
+      const name = node.callee.name
+
+      // __py_adder(a, b)  ==> a b ADDG
+      if (name === '__py_adder' && node.arguments.length === 2) {
+        const a = node.arguments[0] as any
+        const b = node.arguments[1] as any
+        const { maxStackSize: m1 } = compile(a, indexTable, false)
+        const { maxStackSize: m2 } = compile(b, indexTable, false)
+        addNullaryInstruction(OpCodes.ADDG)
+        return { maxStackSize: Math.max(m1, 1 + m2), insertFlag }
+      }
+
+      // Optional: add these if your lowering uses them
+      if (name === '__py_subber' && node.arguments.length === 2) {
+        const a = node.arguments[0] as any
+        const b = node.arguments[1] as any
+        const { maxStackSize: m1 } = compile(a, indexTable, false)
+        const { maxStackSize: m2 } = compile(b, indexTable, false)
+        addNullaryInstruction(OpCodes.SUBG)
+        return { maxStackSize: Math.max(m1, 1 + m2), insertFlag }
+      }
+
+      if (name === '__py_multiplier' && node.arguments.length === 2) {
+        const a = node.arguments[0] as any
+        const b = node.arguments[1] as any
+        const { maxStackSize: m1 } = compile(a, indexTable, false)
+        const { maxStackSize: m2 } = compile(b, indexTable, false)
+        addNullaryInstruction(OpCodes.MULG)
+        return { maxStackSize: Math.max(m1, 1 + m2), insertFlag }
+      }
+
+      if (name === '__py_modder' && node.arguments.length === 2) {
+        const a = node.arguments[0] as any
+        const b = node.arguments[1] as any
+        const { maxStackSize: m1 } = compile(a, indexTable, false)
+        const { maxStackSize: m2 } = compile(b, indexTable, false)
+        addNullaryInstruction(OpCodes.MODG)
+        return { maxStackSize: Math.max(m1, 1 + m2), insertFlag }
+      }
+    }
     let maxStackOperator = 0
     let callType: 'normal' | 'primitive' | 'internal' = 'normal'
     let callValue: any = NaN
@@ -728,34 +768,38 @@ const compilers: Compilers = {
   },
   // string, boolean, number or null
   Literal({ value }, indexTable, insertFlag) {
-    if (value === null) {
-      addNullaryInstruction(OpCodes.LGCN)
-    } else {
-      switch (typeof value) {
-        case 'boolean':
-          if (value) {
-            addNullaryInstruction(OpCodes.LGCB1)
-          } else {
-            addNullaryInstruction(OpCodes.LGCB0)
-          }
-          break
-        case 'number': // need to adjust depending on target
-          // LGCI takes a signed 32-bit integer operand (hence the range)
-          if (Number.isInteger(value) && -2_147_483_648 <= value && value <= 2_147_483_647) {
-            addUnaryInstruction(OpCodes.LGCI, value)
-          } else {
-            addUnaryInstruction(OpCodes.LGCF64, value)
-          }
-          break
-        case 'string':
-          addUnaryInstruction(OpCodes.LGCS, value)
-          break
-        default:
-          throw new Error(`Unsupported literal: ${value}`)
-      }
-    }
+  // ✅ Treat "undefined literal" as VM undefined sentinel (Python None lowering)
+  if (value === undefined) {
+    addNullaryInstruction(OpCodes.LGCU)
     return { maxStackSize: 1, insertFlag }
-  },
+  }
+
+  if (value === null) {
+    addNullaryInstruction(OpCodes.LGCN)
+    return { maxStackSize: 1, insertFlag }
+  }
+
+  switch (typeof value) {
+    case 'boolean':
+      addNullaryInstruction(value ? OpCodes.LGCB1 : OpCodes.LGCB0)
+      break
+    case 'number':
+      if (Number.isInteger(value) && -2_147_483_648 <= value && value <= 2_147_483_647) {
+        addUnaryInstruction(OpCodes.LGCI, value)
+      } else {
+        addUnaryInstruction(OpCodes.LGCF64, value)
+      }
+      break
+    case 'string':
+      addUnaryInstruction(OpCodes.LGCS, value)
+      break
+    default:
+      throw new Error(`Unsupported literal: ${String(value)}`)
+  }
+
+  return { maxStackSize: 1, insertFlag }
+}
+,
   // convert logical expressions to conditional expressions
   LogicalExpression(node, indexTable, insertFlag, isTailCallPosition = false) {
     if (node.operator === '&&') {
@@ -812,62 +856,205 @@ const compilers: Compilers = {
     throw new Error(`Unsupported UnaryExpression operator ${node.operator}`)
   },
   VariableDeclaration(node, indexTable, insertFlag) {
-    // only supports const / let
-    if (node.kind === 'const' || node.kind === 'let') {
-      // assumes left side can only be name
-      // source spec: only 1 declaration at a time
+    // py-slang often lowers `x = ...` into `var x = ...`
+    // In our VM, Python bindings should behave like mutable `let`.
+    const kind = node.kind === 'var' ? 'let' : node.kind
+
+    // supports const / let (and var-as-let)
+    if (kind === 'const' || kind === 'let') {
       const { id, init } = getSourceVariableDeclaration(node)
 
       const { envLevel, index } = indexOf(indexTable, id)
       const { maxStackSize } = compile(init, indexTable, false)
+
       if (envLevel === 0) {
         addUnaryInstruction(OpCodes.STLG, index)
       } else {
-        // this should never happen
+        // this should never happen for declarations in current design
         addBinaryInstruction(OpCodes.STPG, index, envLevel)
       }
+
       addNullaryInstruction(OpCodes.LGCU)
       return { maxStackSize, insertFlag }
     }
-    throw new Error('var VariableDeclarations not supported')
-  },
-  // Loops need to have their own environment due to closures
-  WhileStatement(rawNode, indexTable, insertFlag) {
+
+    throw new Error(`${node.kind} VariableDeclarations not supported`)
+  }
+,
+
+  /**
+   * 
+   * WhileStatementOld(rawNode, indexTable, insertFlag) {
+    // (1) Parse node + for/while tagging (compile-time only)
     const node = rawNode as TaggedWhileStatement
     const isFor = node.isFor
+
+    // (2) Mark the start of the condition check in the instruction stream.
+    //     This is where the loop back-edge will jump to.
     const condIndex = functionCode.length
+
+    // (3) Compile the loop condition.
+    //     Runtime: pushes boolean onto stack (or truthy value depending on language).
     const { maxStackSize: m1 } = compile(node.test, indexTable, false)
+
+    // (4) Emit "branch if false" with a placeholder offset.
+    //     Runtime: if condition is false, jump out of the loop.
     addUnaryInstruction(OpCodes.BRF, NaN)
-    const BRFIndex = functionCode.length - 1
+    const BRFIndex = functionCode.length - 1  // remember where BRF is to patch later
+
+    // (5) Push loop metadata for patching breaks/continues later (compile-time only)
     loopTracker.push([isFor ? 'for' : 'while', [], [], NaN])
 
-    // Add environment for loop and run in new environment
+    // ============================================================
+    // (6) Per-iteration loop environment (THIS is the JS-ish part)
+    // ============================================================
+
+    // (6a) Compile-time: discover locals declared inside the loop body,
+    //      rename to avoid clashes, treat them as block-scoped loop locals.
     const locals = extractAndRenameNames(node.body as es.BlockStatement, new Map())
+
+    // (6b) Runtime: CREATE a new environment frame for the loop body.
+    //      Because this instruction is after condIndex and before the back-edge,
+    //      it runs EVERY ITERATION.
     addUnaryInstruction(OpCodes.NEWENV, locals.size)
+
+    // (6c) Compile-time: extend the index table so body variables resolve into this new env.
     const extendedIndexTable = extendIndexTable(indexTable, locals)
+
+    // (6d) Tag body and compile it.
+    //      Runtime: executes the loop body in the fresh env created by NEWENV.
     const body = node.body as TaggedBlockStatement
     body.isLoopBlock = true
     const { maxStackSize: m2 } = compile(body, extendedIndexTable, false)
+
+    // ============================================================
+    // (7) Continue destination setup (while case)
+    // ============================================================
+
     if (!isFor) {
-      // for while loops, the `continue` statement should branch here
+      // (7a) For a real while-loop, continue should jump to "end of body",
+      //      not to the condition.
+      //
+      // Why? Because in this design, you WANT continue to still hit POPENV
+      // (which is about to be emitted next), so the per-iteration env is cleaned up.
       loopTracker[loopTracker.length - 1][CONT_DEST_INDEX] = functionCode.length
     }
+
+    // ============================================================
+    // (8) Per-iteration environment teardown
+    // ============================================================
+
+    // (8a) Runtime: POP the environment created earlier by NEWENV.
+    //      This happens EVERY ITERATION (unless control flow jumps out).
     addNullaryInstruction(OpCodes.POPENV)
+
+    // ============================================================
+    // (9) Loop back-edge: jump back to re-check the condition
+    // ============================================================
+
     const endLoopIndex = functionCode.length
+
+    // (9a) Runtime: unconditional branch back to condIndex.
+    //      Because condIndex is before NEWENV, this re-enters the loop
+    //      by re-checking condition then re-running NEWENV again -> per-iteration env.
     addUnaryInstruction(OpCodes.BR, condIndex - endLoopIndex)
+
+    // ============================================================
+    // (10) Patch the BRF to jump out of the loop
+    // ============================================================
+
+    // (10a) Now that we know how long the loop body is, patch BRF offset.
+    //       Runtime: if condition is false at the top, it jumps here (after the BR).
     functionCode[BRFIndex][1] = functionCode.length - BRFIndex
 
-    // update BR instructions within loop
+    // ============================================================
+    // (11) Patch break and continue instructions emitted inside the loop
+    // ============================================================
+
     const curLoop = loopTracker.pop()!
+
+    // (11a) Patch each break: jump to after the loop.
+    //       NOTE: your BreakStatement emitted a POPENV before BR (in the old code),
+    //       so break does "pop env now, then branch out".
     for (const b of curLoop[BREAK_INDEX]) {
       functionCode[b][1] = functionCode.length - b
+    }
+
+    // (11b) Patch each continue: jump to CONT_DEST_INDEX.
+    //       For while loops, CONT_DEST_INDEX was set to just before POPENV,
+    //       so continue branches to the "cleanup point" and then loops back.
+    for (const c of curLoop[CONT_INDEX]) {
+      functionCode[c][1] = curLoop[CONT_DEST_INDEX] - c
+    }
+
+    // ============================================================
+    // (12) Push undefined as the value of the while statement (statement-as-expression design)
+    // ============================================================
+
+    addNullaryInstruction(OpCodes.LGCU)
+    return { maxStackSize: Math.max(m1, m2), insertFlag }
+  },
+   *
+   */
+
+  WhileStatement(rawNode, indexTable, insertFlag) {
+    const node = rawNode as TaggedWhileStatement
+    const isFor = node.isFor
+
+    // (1) Condition label (continue should jump here for while loops)
+    const condIndex = functionCode.length
+
+    // (2) Compile condition + placeholder exit branch
+    const { maxStackSize: m1 } = compile(node.test, indexTable, false)
+    addUnaryInstruction(OpCodes.BRF, NaN)
+    const BRFIndex = functionCode.length - 1
+
+    // (3) Track break/continue sites for later patching
+    loopTracker.push([isFor ? 'for' : 'while', [], [], NaN])
+
+    // (4) Continue destination:
+    //     - while: re-check condition
+    //     - for (transformed): compileStatements will set it to the update expression
+    if (!isFor) {
+      loopTracker[loopTracker.length - 1][CONT_DEST_INDEX] = condIndex
+    }
+
+    // (5) Compile loop body in the SAME environment (Pythonic: no loop scope)
+    const body = node.body as TaggedBlockStatement
+    body.isLoopBlock = true
+    const { maxStackSize: m2 } = compile(body, indexTable, false)
+
+    // (6) Back-edge to condition
+    const backEdgeIndex = functionCode.length
+    addUnaryInstruction(OpCodes.BR, condIndex - backEdgeIndex)
+
+    // (7) Exit label (first instruction after the loop)
+    const exitIndex = functionCode.length
+
+    // (8) Patch BRF to exit label
+    functionCode[BRFIndex][1] = exitIndex - BRFIndex
+
+    // (9) Patch break and continue jumps
+    const curLoop = loopTracker.pop()!
+    for (const b of curLoop[BREAK_INDEX]) {
+      functionCode[b][1] = exitIndex - b
     }
     for (const c of curLoop[CONT_INDEX]) {
       functionCode[c][1] = curLoop[CONT_DEST_INDEX] - c
     }
+
+    // (10) While as an expression yields undefined (keep your language design)
     addNullaryInstruction(OpCodes.LGCU)
+
     return { maxStackSize: Math.max(m1, m2), insertFlag }
+  },
+
+  EmptyStatement(_node, _indexTable, insertFlag) {
+    // no-op statement: still produce a value so compileStatements can POPG safely
+    addNullaryInstruction(OpCodes.LGCU)
+    return { maxStackSize: 1, insertFlag }
   }
+
 }
 
 const compile: NodeCompiler<Node> = (expr, indexTable, insertFlag, isTailCallPosition = false) => {
@@ -975,44 +1162,229 @@ export function compileToIns(
 
 // transform according to Source 3 spec. Refer to spec for the way of transformation
 function transformForLoopsToWhileLoops(program: es.Program) {
+  let gensym = 0
+  const fresh = (base: string, loc?: es.SourceLocation | null) => {
+    const l = loc?.start.line ?? 0
+    const c = loc?.start.column ?? 0
+    gensym++
+    return `${base}-${l}-${c}-${gensym}`
+  }
+
+  function forceBlock(stmt: es.Statement): es.BlockStatement {
+    return stmt.type === 'BlockStatement' ? stmt : create.blockStatement([stmt as any])
+  }
+
+  // Extract loop var name + start expr from init
+  function parseInit(init: es.ForStatement['init']) {
+    if (!init) return null
+
+    // case: for (let/const i = e1; ...; ...)
+    if (init.type === 'VariableDeclaration') {
+      const decl = getSourceVariableDeclaration(init)
+      if (decl.id.type !== 'Identifier' || !decl.init) return null
+      return {
+        kind: init.kind, // 'let' | 'const'
+        loopVar: decl.id, // Identifier
+        start: decl.init as es.Expression,
+        loc: init.loc
+      }
+    }
+
+    // If you want to support: for (i = e1; ...; ...) you can add it here.
+    return null
+  }
+
+  // Accept only i < e2 (you can expand this later)
+  function parseTest(test: es.ForStatement['test'], loopVarName: string) {
+    if (!test || test.type !== 'BinaryExpression') return null
+    if (test.operator !== '<') return null
+    if (test.left.type !== 'Identifier' || test.left.name !== loopVarName) return null
+    return test.right as es.Expression
+  }
+
+  // Extract step e3 from common update forms
+  function parseStep(update: es.ForStatement['update'], loopVarName: string): es.Expression | null {
+    if (!update) return null
+
+    // i++
+    if (
+      update.type === 'UpdateExpression' &&
+      update.operator === '++' &&
+      update.argument.type === 'Identifier' &&
+      update.argument.name === loopVarName
+    ) {
+      return create.literal(1) as any
+    }
+
+    // i--
+    if (
+      update.type === 'UpdateExpression' &&
+      update.operator === '--' &&
+      update.argument.type === 'Identifier' &&
+      update.argument.name === loopVarName
+    ) {
+      return create.literal(-1) as any
+    }
+
+    // i += e3
+    if (
+      update.type === 'AssignmentExpression' &&
+      update.operator === '+=' &&
+      update.left.type === 'Identifier' &&
+      update.left.name === loopVarName
+    ) {
+      return update.right as es.Expression
+    }
+
+    // i = i + e3
+    if (
+      update.type === 'AssignmentExpression' &&
+      update.operator === '=' &&
+      update.left.type === 'Identifier' &&
+      update.left.name === loopVarName &&
+      update.right.type === 'BinaryExpression' &&
+      update.right.operator === '+' &&
+      update.right.left.type === 'Identifier' &&
+      update.right.left.name === loopVarName
+    ) {
+      return update.right.right as es.Expression
+    }
+
+    return null
+  }
+
+  // Manual var decl builders (safe regardless of what helpers exist)
+  function constDecl(name: string, init: es.Expression, loc?: es.SourceLocation | null): es.VariableDeclaration {
+    const d: es.VariableDeclaration = {
+      type: 'VariableDeclaration',
+      kind: 'const',
+      declarations: [
+        {
+          type: 'VariableDeclarator',
+          id: { type: 'Identifier', name },
+          init
+        }
+      ]
+    }
+    if (loc) d.loc = loc
+    return d
+  }
+
+  function letDecl(name: string, init: es.Expression, loc?: es.SourceLocation | null): es.VariableDeclaration {
+    const d: es.VariableDeclaration = {
+      type: 'VariableDeclaration',
+      kind: 'let',
+      declarations: [
+        {
+          type: 'VariableDeclarator',
+          id: { type: 'Identifier', name },
+          init
+        }
+      ]
+    }
+    if (loc) d.loc = loc
+    return d
+  }
+
   simple(program, {
     ForStatement(node) {
       const { test, body, init, update } = node as es.ForStatement
-      let forLoopBody = body
-      // Source spec: init must be present
-      if (init!.type === 'VariableDeclaration') {
-        const {
-          id: { name: loopVarName }
-        } = getSourceVariableDeclaration(init)
 
-        // loc is used for renaming. It doesn't matter if we use the same location, as the
-        // renaming function will notice that they are the same, and rename it further so that
-        // there aren't any clashes.
-        const copyOfLoopVarName = 'copy-of-' + loopVarName
-        const innerBlock = create.blockStatement([
-          create.constantDeclaration(loopVarName, create.identifier(copyOfLoopVarName), init.loc),
-          body
-        ])
-        forLoopBody = create.blockStatement([
-          create.constantDeclaration(copyOfLoopVarName, create.identifier(loopVarName), init.loc),
-          innerBlock
-        ])
+      // Only apply this scheme if it matches the canonical "range-like" pattern.
+      const parsedInit = parseInit(init)
+      if (!parsedInit) return
+
+      const loopVarName = parsedInit.loopVar.name
+      const endExpr = parseTest(test, loopVarName)
+      if (!endExpr) return
+
+      const stepExpr = parseStep(update, loopVarName)
+      if (!stepExpr) return
+
+      // ------------------------------------------------------------
+      // Fix we discussed:
+      // If the original loop variable was declared as const,
+      // we must make it let, because we will generate: i = _i_
+      // and your AssignmentExpression compiler rejects const assignment.
+      // ------------------------------------------------------------
+      if (init && init.type === 'VariableDeclaration' && init.kind === 'const') {
+        init.kind = 'let'
       }
-      const assignment1 =
-        init && init.type === 'VariableDeclaration'
-          ? init
-          : create.expressionStatement(init as es.Expression)
-      const assignment2 = create.expressionStatement(update!)
-      const newLoopBody = create.blockStatement([forLoopBody, assignment2])
-      const newLoop = create.whileStatement(newLoopBody, test!) as TaggedWhileStatement
+
+      const bodyBlock = forceBlock(body)
+
+      // Fresh temp names
+      const e1 = fresh('_e1', node.loc)
+      const e2 = fresh('_e2', node.loc)
+      const e3 = fresh('_e3', node.loc)
+      const ii = fresh('_i', node.loc)
+
+      // _e1 = e1; _e2 = e2; _e3 = e3;
+      const e1Decl = constDecl(e1, parsedInit.start, parsedInit.loc)
+      const e2Decl = constDecl(e2, endExpr, parsedInit.loc)
+      const e3Decl = constDecl(e3, stepExpr, parsedInit.loc)
+
+      // _i = _e1;
+      const iDecl = letDecl(ii, create.identifier(e1) as any, parsedInit.loc)
+
+      // i = _i;     
+      const assignLoopVar = create.expressionStatement(
+        create.assignmentExpression(
+          create.identifier(loopVarName),
+          create.identifier(ii)
+        ) as any
+      ) as any
+
+      // Update: _i_ = _i_ + _e3_
+      const updateI = create.expressionStatement(
+        create.assignmentExpression(
+          create.identifier(ii),
+          create.binaryExpression("+", create.identifier(ii), create.identifier(e3)) as any
+        ) as any
+      ) as any
+
+
+      // while (_i < _e2) { i = _i; <body>; _i = _i + _e3; }
+      // Note: this is the positive-step condition; we can extend to negative-step later.
+      const whileCond = create.binaryExpression('<', create.identifier(ii), create.identifier(e2)) as any
+      const newWhileBody = create.blockStatement([
+        assignLoopVar,
+        ...bodyBlock.body,
+        updateI
+      ]) as any
+
+      const newLoop = create.whileStatement(newWhileBody, whileCond) as TaggedWhileStatement
       newLoop.isFor = true
-      const newBlockBody = [assignment1, newLoop]
-      node = node as es.BlockStatement
-      node.body = newBlockBody
-      node.type = 'BlockStatement'
+
+      // Replace ForStatement with:
+      // {
+      //   const _e1 = e1; const _e2 = e2; const _e3 = e3;
+      //   let _i = _e1;
+      //   <original init (now let) or you can omit it>
+      //   while (...) { ... }
+      // }
+      //
+      // IMPORTANT: we do NOT keep the original "update" because updateI replaces it.
+      // We also don't need the original init statement separately because e1Decl captures start.
+      // But we DO want the user variable to exist in scope (let i = ...), so we keep init (now let).
+      const initStmt = init as any // already in correct AST form
+
+      const newBlockBody = [
+        e1Decl as any,
+        e2Decl as any,
+        e3Decl as any,
+        initStmt,          // ensures user loop variable is declared (and now 'let' if it was const)
+        iDecl as any,
+        newLoop as any
+      ]
+
+      ;(node as any).type = 'BlockStatement'
+      ;(node as any).body = newBlockBody
     }
   })
 }
+
+
 
 function insertEmptyElseBlocks(program: es.Program) {
   simple(program, {
